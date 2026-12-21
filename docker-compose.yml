@@ -1,0 +1,163 @@
+services:
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: orchestryx
+      POSTGRES_PASSWORD: password
+      POSTGRES_DB: orchestryx
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U orchestryx"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # ── One-shot migration runner ─────────────────────────────────────────────
+  # Run this before starting the API for the first time or after pulling
+  # changes that include new Alembic revisions:
+  #
+  #   docker compose run --rm migrate
+  #
+  # In CI / ECS the equivalent command is:
+  #   alembic upgrade head
+  migrate:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://orchestryx:password@db:5432/orchestryx
+      DB_SSL_MODE: disable
+      # Remaining vars are not needed for migrations but config.py requires them.
+      AWS_REGION: ${AWS_REGION:-eu-central-1}
+      COGNITO_USER_POOL_ID: ${COGNITO_USER_POOL_ID:-local}
+      COGNITO_APP_CLIENT_ID: ${COGNITO_APP_CLIENT_ID:-local}
+      SQS_PROVISION_URL: ${SQS_PROVISION_URL:-https://sqs.eu-central-1.amazonaws.com/000000000000/orchestryx-provision-lab}
+      SQS_DESTROY_URL: ${SQS_DESTROY_URL:-https://sqs.eu-central-1.amazonaws.com/000000000000/orchestryx-destroy-lab}
+    command: ["alembic", "upgrade", "head"]
+    # Do not restart — this is a one-shot job.
+    restart: "no"
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    env_file:
+      - .env
+    depends_on:
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    ports:
+      - "8000:8000"
+    environment:
+      DATABASE_URL: postgresql://orchestryx:password@db:5432/orchestryx
+      DB_SSL_MODE: disable
+      SQL_ECHO: ${SQL_ECHO:-false}
+      AWS_REGION: ${AWS_REGION:-eu-central-1}
+      AWS_ACCOUNT_ID: ${AWS_ACCOUNT_ID:-}
+      COGNITO_USER_POOL_ID: ${COGNITO_USER_POOL_ID}
+      COGNITO_APP_CLIENT_ID: ${COGNITO_APP_CLIENT_ID}
+      SQS_PROVISION_URL: ${SQS_PROVISION_URL}
+      SQS_DESTROY_URL: ${SQS_DESTROY_URL}
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-http://localhost:3000}
+      PROVISION_QUEUE: ${PROVISION_QUEUE:-orchestryx-provision-lab}
+      DESTROY_QUEUE: ${DESTROY_QUEUE:-orchestryx-destroy-lab}
+      LAB_RUNTIME_ENABLED: "true"
+      LAB_MAX_ACTIVE_PER_USER: ${LAB_MAX_ACTIVE_PER_USER:-2}
+      LAB_PROVISION_TIMEOUT_SECONDS: ${LAB_PROVISION_TIMEOUT_SECONDS:-900}
+      LAB_STARTUP_RETRY_SECONDS: ${LAB_STARTUP_RETRY_SECONDS:-30}
+      LAB_CLEANUP_STUCK_AFTER_SECONDS: ${LAB_CLEANUP_STUCK_AFTER_SECONDS:-1200}
+      LAB_RETENTION_DAYS: ${LAB_RETENTION_DAYS:-14}
+      LAB_ECS_CLUSTER: ${LAB_ECS_CLUSTER:-orchestryx}
+      LAB_ECS_SUBNET_IDS: ${LAB_ECS_SUBNET_IDS:-}
+      LAB_ECS_SECURITY_GROUP_IDS: ${LAB_ECS_SECURITY_GROUP_IDS:-}
+      LAB_ECS_ASSIGN_PUBLIC_IP: ${LAB_ECS_ASSIGN_PUBLIC_IP:-false}
+      LAB_ECS_PUBLIC_ACCESS_ENABLED: ${LAB_ECS_PUBLIC_ACCESS_ENABLED:-false}
+      LAB_ECS_TASK_EXECUTION_ROLE_ARN: ${LAB_ECS_TASK_EXECUTION_ROLE_ARN:-}
+      LAB_ECS_TASK_ROLE_ARN: ${LAB_ECS_TASK_ROLE_ARN:-}
+      LAB_ECS_LOG_GROUP: ${LAB_ECS_LOG_GROUP:-/ecs/orchestryx-labs}
+      LAB_ECS_LOG_STREAM_PREFIX: ${LAB_ECS_LOG_STREAM_PREFIX:-lab}
+      LAB_ECS_CPU: ${LAB_ECS_CPU:-512}
+      LAB_ECS_MEMORY_MIB: ${LAB_ECS_MEMORY_MIB:-1024}
+      LAB_VPN_CONFIG_SECRET_ID: ${LAB_VPN_CONFIG_SECRET_ID:-}
+      LAB_VPN_CONFIG_INLINE: ${LAB_VPN_CONFIG_INLINE:-}
+      COGNITO_JWKS_TTL_SECONDS: ${COGNITO_JWKS_TTL_SECONDS:-3600}
+      AWS_ECS_CLUSTER: ${AWS_ECS_CLUSTER:-orchestryx}
+      AWS_API_SERVICE: ${AWS_API_SERVICE:-orchestryx-api-service}
+      AWS_WORKER_SERVICE: ${AWS_WORKER_SERVICE:-orchestryx-worker-service}
+      AWS_AURORA_CLUSTER: ${AWS_AURORA_CLUSTER:-orchestryx-db}
+      AWS_COGNITO_POOL_ID: ${AWS_COGNITO_POOL_ID:-}
+      AWS_API_LOG_GROUP: ${AWS_API_LOG_GROUP:-/ecs/orchestryx-api}
+      AWS_WORKER_LOG_GROUP: ${AWS_WORKER_LOG_GROUP:-/ecs/orchestryx-worker}
+      AWS_ECR_API_REPOSITORY: ${AWS_ECR_API_REPOSITORY:-orchestryx-api}
+      AWS_ECR_WORKER_REPOSITORY: ${AWS_ECR_WORKER_REPOSITORY:-orchestryx-worker}
+      AWS_VPC_ID: ${AWS_VPC_ID:-}
+    volumes:
+      - ~/.aws:/root/.aws:ro
+    # The API no longer runs migrations on startup.  Run the 'migrate' service
+    # first, or use `docker compose run --rm migrate` before `docker compose up api`.
+
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.worker
+    env_file:
+      - .env
+    depends_on:
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      DATABASE_URL: postgresql://orchestryx:password@db:5432/orchestryx
+      DB_SSL_MODE: disable
+      SQL_ECHO: ${SQL_ECHO:-false}
+      AWS_REGION: ${AWS_REGION:-eu-central-1}
+      AWS_ACCOUNT_ID: ${AWS_ACCOUNT_ID:-}
+      COGNITO_USER_POOL_ID: ${COGNITO_USER_POOL_ID}
+      COGNITO_APP_CLIENT_ID: ${COGNITO_APP_CLIENT_ID}
+      SQS_PROVISION_URL: ${SQS_PROVISION_URL}
+      SQS_DESTROY_URL: ${SQS_DESTROY_URL}
+      PROVISION_QUEUE: ${PROVISION_QUEUE:-orchestryx-provision-lab}
+      DESTROY_QUEUE: ${DESTROY_QUEUE:-orchestryx-destroy-lab}
+      LAB_RUNTIME_ENABLED: "true"
+      LAB_MAX_ACTIVE_PER_USER: ${LAB_MAX_ACTIVE_PER_USER:-2}
+      LAB_PROVISION_TIMEOUT_SECONDS: ${LAB_PROVISION_TIMEOUT_SECONDS:-900}
+      LAB_STARTUP_RETRY_SECONDS: ${LAB_STARTUP_RETRY_SECONDS:-30}
+      LAB_CLEANUP_STUCK_AFTER_SECONDS: ${LAB_CLEANUP_STUCK_AFTER_SECONDS:-1200}
+      LAB_RETENTION_DAYS: ${LAB_RETENTION_DAYS:-14}
+      LAB_ECS_CLUSTER: ${LAB_ECS_CLUSTER:-orchestryx}
+      LAB_ECS_SUBNET_IDS: ${LAB_ECS_SUBNET_IDS:-}
+      LAB_ECS_SECURITY_GROUP_IDS: ${LAB_ECS_SECURITY_GROUP_IDS:-}
+      LAB_ECS_ASSIGN_PUBLIC_IP: ${LAB_ECS_ASSIGN_PUBLIC_IP:-false}
+      LAB_ECS_PUBLIC_ACCESS_ENABLED: ${LAB_ECS_PUBLIC_ACCESS_ENABLED:-false}
+      LAB_ECS_TASK_EXECUTION_ROLE_ARN: ${LAB_ECS_TASK_EXECUTION_ROLE_ARN:-}
+      LAB_ECS_TASK_ROLE_ARN: ${LAB_ECS_TASK_ROLE_ARN:-}
+      LAB_ECS_LOG_GROUP: ${LAB_ECS_LOG_GROUP:-/ecs/orchestryx-labs}
+      LAB_ECS_LOG_STREAM_PREFIX: ${LAB_ECS_LOG_STREAM_PREFIX:-lab}
+      LAB_ECS_CPU: ${LAB_ECS_CPU:-512}
+      LAB_ECS_MEMORY_MIB: ${LAB_ECS_MEMORY_MIB:-1024}
+      LAB_VPN_CONFIG_SECRET_ID: ${LAB_VPN_CONFIG_SECRET_ID:-}
+      LAB_VPN_CONFIG_INLINE: ${LAB_VPN_CONFIG_INLINE:-}
+      AWS_ECS_CLUSTER: ${AWS_ECS_CLUSTER:-orchestryx}
+      AWS_API_SERVICE: ${AWS_API_SERVICE:-orchestryx-api-service}
+      AWS_WORKER_SERVICE: ${AWS_WORKER_SERVICE:-orchestryx-worker-service}
+      AWS_AURORA_CLUSTER: ${AWS_AURORA_CLUSTER:-orchestryx-db}
+      AWS_COGNITO_POOL_ID: ${AWS_COGNITO_POOL_ID:-}
+      AWS_API_LOG_GROUP: ${AWS_API_LOG_GROUP:-/ecs/orchestryx-api}
+      AWS_WORKER_LOG_GROUP: ${AWS_WORKER_LOG_GROUP:-/ecs/orchestryx-worker}
+      AWS_ECR_API_REPOSITORY: ${AWS_ECR_API_REPOSITORY:-orchestryx-api}
+      AWS_ECR_WORKER_REPOSITORY: ${AWS_ECR_WORKER_REPOSITORY:-orchestryx-worker}
+      AWS_VPC_ID: ${AWS_VPC_ID:-}
+    volumes:
+      - ~/.aws:/root/.aws:ro
+
+volumes:
+  postgres_data:
